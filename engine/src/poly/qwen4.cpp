@@ -1438,9 +1438,9 @@ void Qwen4::gdn(Block& B, int n) {
     conv4_silu(proj, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
 #ifdef STRATA_POLY_GDN_MMA
-    // The chunked MMA path batches state commits across a call; under the loop each pass keeps its own state,
-    // so the plain step runs (as the alesha-pro fork disables its batched GDN commit under an adapter).
-    if (!(gdn_mma_.enabled() && !loop_on_ && !recording_ &&
+    // Safe under the loop: the MMA path commits the state within its own call into the passed buffer, and
+    // loop_bind_state() points B.s at the current pass's state before every run.
+    if (!(gdn_mma_.enabled() && !recording_ &&
           gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
                                s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
 #endif
