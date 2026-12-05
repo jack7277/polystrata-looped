@@ -1,9 +1,11 @@
 # WIKI: как обновлять polystrata-looped
 
-Этот каталог — git worktree клона `C:\models\PolyStrata`, ветка **`feat/qwen4-loop`**:
+Этот каталог — git worktree основного клона PolyStrata, ветка **`feat/qwen4-loop`**:
 upstream PolyStrata + порт Looped-Qwen4-35B-A3B. `origin` смотрит на
 `simplexai-labs/PolyStrata`. Свой репозиторий: **jack7277/polystrata-looped**
 (главная ветка там тоже `feat/qwen4-loop`).
+
+Все команды ниже выполняются **из корня этого каталога** (кроме шага 2 — он про основной клон).
 
 Краткая карта «что где» — [AGENTS.md](AGENTS.md). Описание и скорости — [README.md](README.md) (RU+EN)
 и [README.looped.md](README.looped.md) (подробно, EN).
@@ -13,22 +15,22 @@ upstream PolyStrata + порт Looped-Qwen4-35B-A3B. `origin` смотрит н�
 | Часть | Откуда | Обновлять? |
 |---|---|---|
 | Движок `strata-poly` (этот каталог) | upstream `origin/main` | да, merge + пересборка |
-| Serve/консоль (`C:\models\PolyStrata\terminal`) | upstream `origin/main` | да, merge, без сборки |
+| Serve/консоль (основной клон PolyStrata) | upstream `origin/main` | да, merge, без сборки |
 | Модель GGUF, loop-адаптер, expert-profile | локальные файлы | нет, от upstream не зависят |
 | Батник на рабочем столе | твой собственный | только если меняешь настройки |
 
 ## Подготовка
 
-1. **Закрой окно сервера** (батник `Qwen4-35B-A3B-Looped-PolyStrata.bat`). Порт 8097 должен быть
-   свободен, иначе `strata-poly.exe` занят и сборка упадёт на линковке.
-2. Для сборки нужны: VS 18 BuildTools (C++ workload), CUDA 13.4, cmake + ninja в PATH — всё уже стоит.
+1. **Закрой окно сервера** (батник `Qwen4-35B-A3B-Looped-PolyStrata.bat` с рабочего стола).
+   Порт 8097 должен быть свободен, иначе `strata-poly.exe` занят и сборка упадёт на линковке.
+2. Для сборки нужны: VS 18 BuildTools (C++ workload), CUDA 13.4, cmake + ninja в PATH.
 
 ## Шаг 1. Обновить движок (этот каталог)
 
 ```bat
-git -C C:\models\polystrata-looped fetch origin
-git -C C:\models\polystrata-looped merge origin/main
-C:\models\polystrata-looped\build-poly.bat
+git fetch origin
+git merge origin/main
+build-poly.bat
 ```
 
 - `merge` вливает свежий upstream **поверх** порта; ветку не переключаешь, луп остаётся.
@@ -45,12 +47,15 @@ C:\models\polystrata-looped\build-poly.bat
 
 ## Шаг 2. Обновить serve (консоль/сервер)
 
-Батник запускает serve **не из этого каталога**, а из `C:\models\PolyStrata\terminal\serve\server.py`.
-Тот клон стоит на ветке `feat/console-prefill-speed` (показ tok/s в консоли) — **ветку не переключать**.
+Батник запускает serve **не из этого каталога**, а из основного клона PolyStrata
+(`terminal\serve\server.py`). Тот клон стоит на ветке `feat/console-prefill-speed`
+(показ tok/s в консоли) — **ветку не переключать**.
+
+В каталоге основного клона:
 
 ```bat
-git -C C:\models\PolyStrata fetch origin
-git -C C:\models\PolyStrata merge origin/main
+git fetch origin
+git merge origin/main
 ```
 
 Пересборка не нужна — это Python. В этом каталоге `terminal/serve/` тоже есть, но патча показа
@@ -77,7 +82,7 @@ git -C C:\models\PolyStrata merge origin/main
 1. Запусти батник, дождись загрузки модели.
 2. Smoke-запрос: имя модели **строго `qwen4-35b-a3b-looped`**. Другое имя переключает сервер на
    другой движок/конфиг (ловушка `switch_on_request`) — луп не будет задействован, и скорости будут
-   «как без лупа». Готовые запросы: `C:\models\looped-adapter-qwen4\smoke_poly_req.json`,
+   «как без лупа». Готовые тестовые запросы лежат рядом с адаптером: `smoke_poly_req.json`,
    `speed_poly_req.json`, `multiturn_req.json`, `prefill_req.json`.
 3. Ориентиры на RTX 5080 (Q4_K_XL, T=3 + MTP): decode ~89 tok/s, префилл ~835 tok/s на длинном
    промпте с прогретым expert-кэшем. Холодный кэш упирается в SSD — префилл медленнее, это нормально.
