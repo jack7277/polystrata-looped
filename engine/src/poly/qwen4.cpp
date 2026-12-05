@@ -268,7 +268,9 @@ void Qwen4::load_geometry() {
         auto reject = [](bool bad, const char* what) {
             if (bad) throw std::runtime_error(std::string("--loop-adapter: ") + what);
         };
-        reject(opt_.draft || !opt_.draft_model.empty(), "no draft/MTP/DFlash2 under the loop yet (use --no-draft)");
+        // The embedded MTP block (nextn) is allowed: it reads the coda's residual, keeps a state of its own and
+        // runs once a token, outside the loop.  External drafters (DFlash2) tap intermediate layers — not yet.
+        reject(!opt_.draft_model.empty(), "DFlash2/external drafters are not supported under the loop yet");
         reject(opt_.basinkv, "BasinKV is not supported under the loop");
         reject(opt_.kv_resident != 0, "--kv-resident is not supported under the loop");
         reject(opt_.batch != 0, "--batch is not supported under the loop yet");
@@ -2834,9 +2836,13 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
     gr_read(blocks_[(size_t) n_layer_].hc_attn, r_, xn_, xq_, gr_inj_attn_, n);
 }
 
-void Qwen4::block_attend(int64_t pos, int n) { attn(blocks_[(size_t) n_layer_], n_layer_, pos, n); }
+void Qwen4::block_attend(int64_t pos, int n) {
+    kv_rs_cur_ = kv_rs_;   // the draft block's KV lives in the base arena, not the loop's extra-pass one
+    attn(blocks_[(size_t) n_layer_], n_layer_, pos, n);
+}
 
 void Qwen4::block_rows(int64_t pos, int n) {
+    kv_rs_cur_ = kv_rs_;
     Block& B = blocks_[(size_t) n_layer_];
     if (B.idx_block > 0 && !basinkv_on()) {
         lin(B.idx_k_proj, xn_, idx_kraw_, n);
