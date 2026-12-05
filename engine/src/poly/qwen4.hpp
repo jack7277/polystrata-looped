@@ -66,6 +66,7 @@ protected:
     int guess_vocab() const override { return 131072; }
     size_t extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
+    void save_run(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
     void assign_scratch() override;
@@ -95,6 +96,13 @@ protected:
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     int head_key(int il, int n) const override;
+    int tail_key(int il, int n) const override;
+    // the looped core's layers do not run in linear order: co-reads must take each call through next_layer()'s
+    // itinerary (the by-layer read path walks lo_..hi_ linearly and would run the core once)
+    bool reads_by_layer() const override { return !loop_on_; }
+    int next_layer(int il) override;
+    int current_pass() const override { return loop_pass_; }
+    bool can_defer_step(int il) const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
@@ -163,6 +171,24 @@ private:
         block_q4_0* h_v_q4 = nullptr;
         int next_attn = -1;
         int basin_layer = -1;
+
+        // Looped recurrent core (--loop-adapter): the pass-0 state beside one state per extra pass (1..T-1)
+        float* past0 = nullptr;
+        float* s0 = nullptr;
+        struct XQsa {
+            uint16_t* keys = nullptr;
+            uint16_t* vals = nullptr;
+            int8_t* k_codes = nullptr;
+            uint16_t* k_scales = nullptr;
+            int8_t* v_codes = nullptr;
+            uint16_t* v_scales = nullptr;
+            float* idx_pool = nullptr;
+            float* idx_raw_ring = nullptr;
+        };
+        XQsa qsa0;
+        std::vector<float*> x_past, x_s;   ///< GDN conv / recurrent state of each extra pass
+        std::vector<XQsa> xqsa;            ///< QSA KV / indexer state of each extra pass
+        std::vector<size_t> x_extra_off;   ///< extra_bytes() offset of each extra pass's raw indexer tail
     };
 
     struct KvStage {
@@ -242,7 +268,20 @@ private:
     int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0, n_qsa_ = 0;
     size_t kv_rs_ = 0;
+    size_t kv_rs_cur_ = 0;   ///< codes-arena row stride of the run under way (extra loop passes have their own arena)
     size_t extra_bytes_ = 0;
+
+    // Looped recurrent core (--loop-adapter, alesha-v3 gated_workspace): T passes over [core_start, core_end),
+    // each extra pass with its own GDN/QSA state; HCWorkspaceEntry at the core entry and HCCrossPassMixer before
+    // the trained mixer layers, both reading the previous pass's core-exit residual.
+    bool loop_on_ = false;
+    int loop_core_start_ = 0, loop_core_end_ = 0, loop_passes_ = 1, loop_pass_ = 0;
+    float* loop_anchor_ = nullptr;   ///< residual at the core entry of pass 0, [buf rows, hc_dim]
+    float* loop_mprev_ = nullptr;    ///< residual at the core exit of the previous pass, [buf rows, hc_dim]
+    size_t loop_kv_rs_ = 0;          ///< row stride of the extra-pass QSA codes arena
+    bool loop_core(int il) const { return loop_on_ && il >= loop_core_start_ && il < loop_core_end_; }
+    void loop_bind_state(Block& B, int il);
+    void loop_pre_layer(int il, int n);
     size_t ple_extra_off_ = 0;
     GdnMmaControl gdn_mma_;
     int chunk_ = 1;

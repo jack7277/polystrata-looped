@@ -8,6 +8,7 @@
 #include "q35_scratch_arena.hpp"
 #include "qwen4_kernels.hpp"
 #include "runtime.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -258,6 +259,37 @@ void Qwen4::load_geometry() {
         kernels::native_mmvq_set_b6_rows(2);
     }
 #endif
+
+    // Looped recurrent core (--loop-adapter): load the adapter, take the core range from its sidecar json.
+    if (!opt_.loop_adapter.empty()) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+        throw std::runtime_error("--loop-adapter is CUDA-only for now");
+#else
+        auto reject = [](bool bad, const char* what) {
+            if (bad) throw std::runtime_error(std::string("--loop-adapter: ") + what);
+        };
+        reject(opt_.draft || !opt_.draft_model.empty(), "no draft/MTP/DFlash2 under the loop yet (use --no-draft)");
+        reject(opt_.basinkv, "BasinKV is not supported under the loop");
+        reject(opt_.kv_resident != 0, "--kv-resident is not supported under the loop");
+        reject(opt_.batch != 0, "--batch is not supported under the loop yet");
+        reject(!opt_.layer_split.empty(), "a layer split is not supported under the loop");
+        reject(opt_.kv_format != KvFmt::kFp16 && opt_.kv_format != KvFmt::kQ8_0,
+               "only --kv fp16 / q8_0 under the loop");
+        reject(n_layer_ != 40 || n_embd_ != 2048 || hc_ != 4,
+               "the Looped adapters are trained for Qwen4-35B-A3B (40 layers, hidden 2048, 4 streams)");
+        const int T = opt_.loop_passes > 0 ? opt_.loop_passes : 2;
+        std::string summary, err;
+        if (!strata::kernels::loop_adapter_load(opt_.loop_adapter, T, 0.0f, n_layer_, n_embd_, hc_, summary, err))
+            throw std::runtime_error(err);
+        const strata::kernels::LoopAdapter& la = strata::kernels::loop_adapter();
+        loop_on_ = true;
+        loop_core_start_ = la.core_start;
+        loop_core_end_ = la.core_end;
+        loop_passes_ = la.num_passes;
+        loop_pass_ = 0;
+        std::fprintf(stderr, "strata-poly: Qwen4 Looped core: %s\n", summary.c_str());
+#endif
+    }
 }
 
 Dev Qwen4::load_hc_norm(const TensorInfo* t, const std::string& name) {
@@ -348,6 +380,13 @@ void Qwen4::load_layer(int il) {
             B.idx_k_norm = f32("indexer.k_norm.weight", idx_dim_);
             B.extra_off = extra_bytes_;
             extra_bytes_ += (size_t) (B.idx_block - 1) * (size_t) idx_dim_ * sizeof(float);
+            if (loop_core(il)) {
+                B.x_extra_off.resize((size_t) loop_passes_ - 1);
+                for (int p = 0; p < loop_passes_ - 1; ++p) {
+                    B.x_extra_off[(size_t) p] = extra_bytes_;
+                    extra_bytes_ += (size_t) (B.idx_block - 1) * (size_t) idx_dim_ * sizeof(float);
+                }
+            }
             ++n_qsa_;
         }
         ++n_attn_;
@@ -480,6 +519,15 @@ void Qwen4::load_block_drafter() {
 size_t Qwen4::recurrent_floats() const {
     size_t n = size_t(n_gdn_) * (size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_);
     if (has_ple_ && runs(ple_layer_)) n += size_t(ple_hist_len_) * (size_t) hc_dim_;
+    if (loop_on_) {
+        // every extra pass keeps a GDN state of its own for each core GDN layer (alloc_caches carves them in the
+        // same order right after the base layers' state)
+        int core_gdn = 0;
+        for (int il = loop_core_start_; il < loop_core_end_; ++il)
+            if (rec_layers_[(size_t) il]) ++core_gdn;
+        n += size_t(loop_passes_ - 1) * size_t(core_gdn) *
+             (size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_);
+    }
     return n;
 }
 
@@ -597,7 +645,65 @@ void Qwen4::alloc_caches() {
                 }
             }
         }
+        if (loop_core(il)) {
+            B.past0 = B.past;
+            B.s0 = B.s;
+            B.qsa0 = {B.keys, B.vals, B.k_codes, B.k_scales, B.v_codes, B.v_scales, B.idx_pool, B.idx_raw_ring};
+        }
     }
+
+    if (loop_on_) {
+        // Extra-pass GDN state: the same state_ arena, carved right after the base layers (recurrent_floats()).
+        const size_t lpast_n = size_t(3) * conv_dim_, ls_n = size_t(v_heads_) * s_dim_ * s_dim_;
+        for (int il = loop_core_start_; il < loop_core_end_; ++il) {
+            Block& B = blocks_[(size_t) il];
+            if (!B.gdn) continue;
+            B.x_past.resize((size_t) loop_passes_ - 1);
+            B.x_s.resize((size_t) loop_passes_ - 1);
+            for (int p = 0; p < loop_passes_ - 1; ++p) {
+                B.x_past[(size_t) p] = st; st += lpast_n;
+                B.x_s[(size_t) p] = st; st += ls_n;
+            }
+        }
+        // Extra-pass QSA KV / indexer state: one codes arena of its own (loop_kv_rs_ row stride), or fp16 buffers.
+        int core_qsa = 0;
+        for (int il = loop_core_start_; il < loop_core_end_; ++il)
+            if (!blocks_[(size_t) il].gdn) ++core_qsa;
+        const size_t xslots = (size_t) (loop_passes_ - 1) * (size_t) core_qsa;
+        int8_t* xcodes = nullptr;
+        uint16_t* xscales = nullptr;
+        if (codes_read() && xslots) {
+            loop_kv_rs_ = xslots * 2 * width;
+            xcodes = (int8_t*) kv_alloc(loop_kv_rs_, 1);
+            xscales = (uint16_t*) kv_alloc(loop_kv_rs_ / 32 * sizeof(uint16_t), 1);
+        }
+        int qrank = 0;
+        for (int il = loop_core_start_; il < loop_core_end_; ++il) {
+            Block& B = blocks_[(size_t) il];
+            if (B.gdn) continue;
+            B.xqsa.resize((size_t) loop_passes_ - 1);
+            for (int p = 0; p < loop_passes_ - 1; ++p) {
+                Block::XQsa& x = B.xqsa[(size_t) p];
+                const size_t slot = (size_t) p * (size_t) core_qsa + (size_t) qrank;
+                if (codes_read()) {
+                    x.k_codes = xcodes + slot * 2 * width;
+                    x.v_codes = x.k_codes + width;
+                    x.k_scales = xscales + slot * 2 * width / 32;
+                    x.v_scales = x.k_scales + width / 32;
+                } else {
+                    x.keys = (uint16_t*) kv_alloc(row, 1);
+                    x.vals = (uint16_t*) kv_alloc(row, 1);
+                }
+                if (B.idx_block > 0) {
+                    x.idx_pool = (float*) kv_alloc((size_t) idx_dim_ * sizeof(float), B.idx_block);
+                    x.idx_raw_ring = (float*) seq_alloc((size_t) kIdxRawRing * (size_t) idx_dim_ * sizeof(float),
+                                                        "loop QSA indexer raw ring");
+                }
+            }
+            ++qrank;
+        }
+    }
+    kv_rs_cur_ = kv_rs_;
 
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), size_t(1), (size_t) rows_);
     if (axes_) return;
@@ -758,6 +864,13 @@ void Qwen4::assign_scratch() {
     gr_inj_attn_ = fbuf(n * (size_t) hc_);
     gr_inj_ffn_ = fbuf(n * (size_t) hc_);
 
+    // Looped core: the pass-0 core-entry anchor and the previous pass's core-exit message, as wide as r_
+    if (loop_on_) {
+        const size_t rrows = std::max<size_t>(streams(), draft_ ? 3 : 1) * (read_rows_ > rows_ ? 2 : 1) * n;
+        loop_anchor_ = fbuf(rrows * (size_t) n_embd_);
+        loop_mprev_ = fbuf(rrows * (size_t) n_embd_);
+    }
+
     // PLE prefetched embeddings stay live from begin_step() through blk.1
     if (has_ple_ && runs(ple_layer_)) {
         ple_emb_ = fbuf(n * (size_t) ple_dim_);
@@ -868,6 +981,7 @@ void Qwen4::reset_call() {
     ple_wait_needed_ = false;
     gr_deferred_write_ = false;
     df2_row_off_ = 0;
+    loop_pass_ = 0;
 }
 
 void Qwen4::on_copy_seq(int from, int to) {
@@ -1322,7 +1436,9 @@ void Qwen4::gdn(Block& B, int n) {
     conv4_silu(proj, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
 #ifdef STRATA_POLY_GDN_MMA
-    if (!(gdn_mma_.enabled() && !recording_ &&
+    // The chunked MMA path batches state commits across a call; under the loop each pass keeps its own state,
+    // so the plain step runs (as the alesha-pro fork disables its batched GDN commit under an adapter).
+    if (!(gdn_mma_.enabled() && !loop_on_ && !recording_ &&
           gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
                                s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
 #endif
@@ -1450,11 +1566,11 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, bool kv_proj_done) {
         }
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
         if (at) {
-            store_q8_at(k_, B.k_codes, B.k_scales, kv_stride, at, n, 0, st_, kv_rs_);
-            store_q8_at(v_, B.v_codes, B.v_scales, kv_stride, at, n, 0, st_, kv_rs_);
+            store_q8_at(k_, B.k_codes, B.k_scales, kv_stride, at, n, 0, st_, kv_rs_cur_);
+            store_q8_at(v_, B.v_codes, B.v_scales, kv_stride, at, n, 0, st_, kv_rs_cur_);
         } else {
-            store_q8(k_, B.k_codes, B.k_scales, kv_stride, pos, n, st_, kv_rs_);
-            store_q8(v_, B.v_codes, B.v_scales, kv_stride, pos, n, st_, kv_rs_);
+            store_q8(k_, B.k_codes, B.k_scales, kv_stride, pos, n, st_, kv_rs_cur_);
+            store_q8(v_, B.v_codes, B.v_scales, kv_stride, pos, n, st_, kv_rs_cur_);
         }
     } else if (at) {
         store_f16_at(k_, B.keys, kv_stride, at, n, 0, st_);
@@ -1888,11 +2004,76 @@ void Qwen4::attn_run_stream(Block& B, int il, int64_t pos, int n) {
 }
 
 int Qwen4::head_key(int il, int n) const {
-    if (blocks_[(size_t) il].gdn) return 0;
+    // A looped core's layer runs once a pass: the recordings of each pass are its own (room_key stays under 64).
+    const int pk = loop_on_ ? loop_pass_ * 64 : 0;
+    if (blocks_[(size_t) il].gdn) return pk;
     if (basinkv_on() && basinkv_) {
-        return pos_ < basinkv_->resident_tokens() ? room_key(n) : 30;
+        return pk + (pos_ < basinkv_->resident_tokens() ? room_key(n) : 30);
     }
-    return room_key(n);
+    return pk + room_key(n);
+}
+
+int Qwen4::tail_key(int il, int n) const {
+    (void) il, (void) n;
+    return loop_on_ ? loop_pass_ : 0;
+}
+
+int Qwen4::next_layer(int il) {
+    if (loop_on_ && il == loop_core_end_ - 1) {
+        if (loop_pass_ + 1 < loop_passes_) {
+            ++loop_pass_;
+            return loop_core_start_;
+        }
+        loop_pass_ = 0;   // the coda runs as pass 0
+    }
+    return il + 1;
+}
+
+bool Qwen4::can_defer_step(int il) const {
+    if (loop_on_) return false;   // v1: no expert deferral across the loop's runs
+    return Engine::can_defer_step(il);
+}
+
+void Qwen4::loop_bind_state(Block& B, int il) {
+    kv_rs_cur_ = kv_rs_;
+    if (!loop_core(il)) return;
+    const int p = loop_pass_;
+    if (B.gdn) {
+        B.past = p == 0 ? B.past0 : B.x_past[(size_t) p - 1];
+        B.s = p == 0 ? B.s0 : B.x_s[(size_t) p - 1];
+    } else {
+        const Block::XQsa& x = p == 0 ? B.qsa0 : B.xqsa[(size_t) p - 1];
+        B.keys = x.keys;
+        B.vals = x.vals;
+        B.k_codes = x.k_codes;
+        B.k_scales = x.k_scales;
+        B.v_codes = x.v_codes;
+        B.v_scales = x.v_scales;
+        B.idx_pool = x.idx_pool;
+        B.idx_raw_ring = x.idx_raw_ring;
+        if (p > 0) kv_rs_cur_ = loop_kv_rs_;
+    }
+}
+
+void Qwen4::loop_pre_layer(int il, int n) {
+    if (!loop_core(il)) return;
+    if (il == loop_core_start_) {
+        const size_t bytes = (size_t) n * (size_t) hc_dim_ * sizeof(float);
+        if (loop_pass_ == 0) {
+            // the anchor: the residual the core's first pass enters with
+            ck(cudaMemcpyAsync(loop_anchor_, r_, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "loop anchor");
+        } else {
+            // the previous pass's core-exit residual, then the workspace entry over anchor + message
+            ck(cudaMemcpyAsync(loop_mprev_, r_, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "loop mprev");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+            strata::kernels::loop_workspace_entry(loop_anchor_, loop_mprev_, r_, loop_pass_ - 1, n, st_);
+#endif
+        }
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (loop_pass_ > 0)
+        strata::kernels::loop_cross_pass_mixer(r_, loop_mprev_, r_, loop_pass_ - 1, il - loop_core_start_, n, st_);
+#endif
 }
 
 void Qwen4::on_keep_truncate(int64_t new_pos, int, int) {
@@ -2114,8 +2295,8 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
     attn_store(B, pos, n, qkv_proj_done);
 
-    const Kvq8 kq8 = q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{};
-    const Kvq8 vq8 = q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{};
+    const Kvq8 kq8 = q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_cur_} : Kvq8{};
+    const Kvq8 vq8 = q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_cur_} : Kvq8{};
     const uint16_t* kc = q8 ? nullptr : B.keys;
     const uint16_t* vc = q8 ? nullptr : B.vals;
 
@@ -2263,10 +2444,10 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
             dequant_q4_to_q8(kb, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, m, st_, ai);
             dequant_q4_to_q8(vb, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, m, st_, ai);
         } else if (q8) {
-            kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), kv_rs_};
-            vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), kv_rs_};
-            store_q8_at(k_ + (size_t) i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
-            store_q8_at(v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
+            kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), kv_rs_cur_};
+            vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), kv_rs_cur_};
+            store_q8_at(k_ + (size_t) i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, ai, m, 0, st_, kv_rs_cur_);
+            store_q8_at(v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0, st_, kv_rs_cur_);
         } else {
             kc = (uint16_t*) seq_buf(r.seq, B.keys);
             vc = (uint16_t*) seq_buf(r.seq, B.vals);
@@ -2315,6 +2496,12 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
 
 void Qwen4::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
+    if (loop_on_ && il < n_layer_) {
+        loop_bind_state(B, il);
+        loop_pre_layer(il, n);
+    } else {
+        kv_rs_cur_ = kv_rs_;
+    }
     if (il == lo_) gr_deferred_write_ = false;
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
@@ -2723,11 +2910,55 @@ void Qwen4::save_layer(int il, int64_t pos, uint8_t* dst) {
     }
     if (B.past) {
         const size_t n = size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_;
-        ck(cudaMemcpyAsync(dst + (size_t) (B.past - state_) * sizeof(float), B.past, n * sizeof(float),
+        // A looped core layer keeps a state per pass: save them all at their own arena offsets (the bound B.past
+        // after a run is the last pass's, not the base).
+        const float* const pasts = loop_core(il) ? B.past0 : B.past;
+        ck(cudaMemcpyAsync(dst + (size_t) (pasts - state_) * sizeof(float), pasts, n * sizeof(float),
                            cudaMemcpyDeviceToHost, cs(st_)), "save gdn state");
+        if (loop_core(il)) {
+            for (int p = 0; p < loop_passes_ - 1; ++p) {
+                const float* xp = B.x_past[(size_t) p];
+                ck(cudaMemcpyAsync(dst + (size_t) (xp - state_) * sizeof(float), xp, n * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)), "save loop gdn state");
+            }
+        }
     }
     if (!B.gdn && B.idx_block > 0 && B.idx_raw_ring) {
-        uint8_t* edst = dst + state_n_ * sizeof(float) + B.extra_off;
+        const size_t row_b = (size_t) idx_dim_ * sizeof(float);
+        const int tail = (int) (pos % B.idx_block);
+        const auto save_tail = [&](uint8_t* edst, const float* ring) {
+            std::memset(edst, 0, (size_t) (B.idx_block - 1) * row_b);
+            for (int k = 0; k < tail; ++k) {
+                const int64_t p = pos - tail + k;
+                const int slot = (int) (p & (kIdxRawRing - 1));
+                ck(cudaMemcpyAsync(edst + (size_t) k * row_b, ring + (size_t) slot * idx_dim_, row_b,
+                                   cudaMemcpyDeviceToHost, cs(st_)), "save idx raw tail");
+            }
+        };
+        save_tail(dst + state_n_ * sizeof(float) + B.extra_off,
+                  loop_core(il) ? B.qsa0.idx_raw_ring : B.idx_raw_ring);
+        if (loop_core(il)) {
+            for (int p = 0; p < loop_passes_ - 1; ++p)
+                save_tail(dst + state_n_ * sizeof(float) + B.x_extra_off[(size_t) p], B.xqsa[(size_t) p].idx_raw_ring);
+        }
+    }
+}
+
+void Qwen4::save_run(int il, int64_t pos, uint8_t* dst) {
+    // read()'s per-run checkpoint: only the pass under way (its pointers are the bound ones); the other passes
+    // are saved by their own runs.
+    if (!loop_core(il)) {
+        save_layer(il, pos, dst);
+        return;
+    }
+    const Block& B = blocks_[(size_t) il];
+    if (B.gdn) {
+        const size_t n = size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_;
+        ck(cudaMemcpyAsync(dst + (size_t) (B.past - state_) * sizeof(float), B.past, n * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)), "save gdn run");
+    } else if (B.idx_block > 0 && B.idx_raw_ring) {
+        const size_t off = loop_pass_ == 0 ? B.extra_off : B.x_extra_off[(size_t) loop_pass_ - 1];
+        uint8_t* edst = dst + state_n_ * sizeof(float) + off;
         const size_t row_b = (size_t) idx_dim_ * sizeof(float);
         const int tail = (int) (pos % B.idx_block);
         std::memset(edst, 0, (size_t) (B.idx_block - 1) * row_b);
@@ -2735,7 +2966,7 @@ void Qwen4::save_layer(int il, int64_t pos, uint8_t* dst) {
             const int64_t p = pos - tail + k;
             const int slot = (int) (p & (kIdxRawRing - 1));
             ck(cudaMemcpyAsync(edst + (size_t) k * row_b, B.idx_raw_ring + (size_t) slot * idx_dim_, row_b,
-                               cudaMemcpyDeviceToHost, cs(st_)), "save idx raw tail");
+                               cudaMemcpyDeviceToHost, cs(st_)), "save idx raw run");
         }
     }
 }
@@ -2754,14 +2985,21 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         const Block& B = blocks_[(size_t) il];
         if (!runs(il) || B.gdn || B.idx_block <= 0 || !B.idx_raw_ring) continue;
-        const uint8_t* esrc = src + B.extra_off;
         const size_t row_b = (size_t) idx_dim_ * sizeof(float);
         const int tail = (int) (pos % B.idx_block);
-        for (int k = 0; k < tail; ++k) {
-            const int64_t p = pos - tail + k;
-            const int slot = (int) (p & (kIdxRawRing - 1));
-            h2d(B.idx_raw_ring + (size_t) slot * idx_dim_, esrc + (size_t) k * row_b, row_b);
-            copied = true;
+        const auto load_tail = [&](const uint8_t* esrc, float* ring) {
+            for (int k = 0; k < tail; ++k) {
+                const int64_t p = pos - tail + k;
+                const int slot = (int) (p & (kIdxRawRing - 1));
+                h2d(ring + (size_t) slot * idx_dim_, esrc + (size_t) k * row_b, row_b);
+            }
+        };
+        load_tail(src + B.extra_off, loop_core(il) ? B.qsa0.idx_raw_ring : B.idx_raw_ring);
+        copied = true;
+        if (loop_core(il)) {
+            for (int p = 0; p < loop_passes_ - 1; ++p) {
+                load_tail(src + B.x_extra_off[(size_t) p], B.xqsa[(size_t) p].idx_raw_ring);
+            }
         }
     }
     if (copied) ck(cudaStreamSynchronize(cs(st_)), "load extra");
@@ -2855,7 +3093,19 @@ size_t Qwen4::card_row_bytes() const {
         kv_b = (size_t) n_attn_ * 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
     // One idx_pool slot per row that ends an idx_block (DeepSeek4 pattern).
     const size_t idx_b = (size_t) n_qsa_ * (size_t) idx_dim_ * sizeof(float);
-    return kv_b + idx_b;
+    size_t loop_b = 0;
+    if (loop_on_) {
+        // every extra pass's core QSA layers keep KV and indexer pools of their own, saved after the base rows
+        int core_qsa = 0;
+        for (int il = loop_core_start_; il < loop_core_end_; ++il)
+            if (!blocks_[(size_t) il].gdn) ++core_qsa;
+        const size_t xslots = (size_t) (loop_passes_ - 1) * (size_t) core_qsa;
+        const size_t xkv = opt_.kv_format == KvFmt::kQ8_0
+            ? xslots * 2 * ((size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t))
+            : xslots * 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+        loop_b = xkv + xslots * (size_t) idx_dim_ * sizeof(float);
+    }
+    return kv_b + idx_b + loop_b;
 }
 
 void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
@@ -2900,43 +3150,97 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             else copy_rows(dst, width, (const uint8_t*) cache + at, pitch, width, (size_t) n, cudaMemcpyDeviceToHost, "save rows");
             dst += (size_t) n * width;
         };
-        for (const Block& B : blocks_) {
+        for (int i = 0; i < (int) blocks_.size(); ++i) {
+            const Block& B = blocks_[(size_t) i];
             if (!B.k_codes) continue;
             const bool h = ring > 0;
-            save(h ? (const void*) B.h_k_codes : (const void*) B.k_codes, h, at_c, pc, crow);
-            save(h ? (const void*) B.h_k_scales : (const void*) B.k_scales, h, at_s, ps, srow);
-            save(h ? (const void*) B.h_v_codes : (const void*) B.v_codes, h, at_c, pc, crow);
-            save(h ? (const void*) B.h_v_scales : (const void*) B.v_scales, h, at_s, ps, srow);
+            // after a run the bound pointers are the last pass's: the base rows are qsa0's
+            const int8_t* kc = loop_core(i) ? B.qsa0.k_codes : B.k_codes;
+            const uint16_t* ks = loop_core(i) ? B.qsa0.k_scales : B.k_scales;
+            const int8_t* vc = loop_core(i) ? B.qsa0.v_codes : B.v_codes;
+            const uint16_t* vs = loop_core(i) ? B.qsa0.v_scales : B.v_scales;
+            save(h ? (const void*) B.h_k_codes : (const void*) kc, h, at_c, pc, crow);
+            save(h ? (const void*) B.h_k_scales : (const void*) ks, h, at_s, ps, srow);
+            save(h ? (const void*) B.h_v_codes : (const void*) vc, h, at_c, pc, crow);
+            save(h ? (const void*) B.h_v_scales : (const void*) vs, h, at_s, ps, srow);
         }
     } else {
         const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
         const size_t at = (size_t) first * row, bytes = (size_t) n * row;
-        for (const Block& B : blocks_) {
+        for (int i = 0; i < (int) blocks_.size(); ++i) {
+            const Block& B = blocks_[(size_t) i];
             if (!B.keys) continue;
+            const uint16_t* keys = loop_core(i) ? B.qsa0.keys : B.keys;
+            const uint16_t* vals = loop_core(i) ? B.qsa0.vals : B.vals;
             if (ring > 0) {
                 std::memcpy(dst, (const uint8_t*) B.h_keys + at, bytes); dst += bytes;
                 std::memcpy(dst, (const uint8_t*) B.h_vals + at, bytes); dst += bytes;
             } else {
-                ck(cudaMemcpy(dst, (const uint8_t*) B.keys + at, bytes, cudaMemcpyDeviceToHost), "save rows"); dst += bytes;
-                ck(cudaMemcpy(dst, (const uint8_t*) B.vals + at, bytes, cudaMemcpyDeviceToHost), "save rows"); dst += bytes;
+                ck(cudaMemcpy(dst, (const uint8_t*) keys + at, bytes, cudaMemcpyDeviceToHost), "save rows"); dst += bytes;
+                ck(cudaMemcpy(dst, (const uint8_t*) vals + at, bytes, cudaMemcpyDeviceToHost), "save rows"); dst += bytes;
             }
         }
     }
 
     // Save QSA pooled indexer keys at the row index that completes each block.
     const size_t key_b = (size_t) idx_dim_ * sizeof(float);
-    for (const Block& B : blocks_) {
+    for (int i = 0; i < (int) blocks_.size(); ++i) {
+        const Block& B = blocks_[(size_t) i];
         if (!B.idx_pool || B.idx_block <= 0) continue;
+        const float* pool = loop_core(i) ? B.qsa0.idx_pool : B.idx_pool;
         const int64_t r = B.idx_block;
         const int64_t b0 = (first + r) / r - 1;
         const int64_t b1 = (first + n) / r;
         std::memset(dst, 0, (size_t) n * key_b);
         if (b1 > b0) {
             ck(cudaMemcpy2D(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
-                            (const uint8_t*) B.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
+                            (const uint8_t*) pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
                             cudaMemcpyDeviceToHost), "save idx_pool");
         }
         dst += (size_t) n * key_b;
+    }
+
+    // The loop's extra passes: their core QSA layers' KV and indexer pools, in pass then layer order.
+    if (loop_on_) {
+        const size_t crow = (size_t) n_kv_ * head_dim_;
+        const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
+        const size_t pc = loop_kv_rs_ ? loop_kv_rs_ : crow, ps = loop_kv_rs_ ? loop_kv_rs_ / 32 * sizeof(uint16_t) : srow;
+        const size_t at_c = (size_t) first * pc, at_s = (size_t) first * ps;
+        const size_t frow = crow * sizeof(uint16_t);
+        for (int p = 0; p < loop_passes_ - 1; ++p) {
+            for (int il = loop_core_start_; il < loop_core_end_; ++il) {
+                const Block& B = blocks_[(size_t) il];
+                if (B.gdn) continue;
+                const Block::XQsa& x = B.xqsa[(size_t) p];
+                if (q8) {
+                    copy_rows(dst, crow, (const uint8_t*) x.k_codes + at_c, pc, crow, (size_t) n, cudaMemcpyDeviceToHost, "save loop k"); dst += (size_t) n * crow;
+                    copy_rows(dst, srow, (const uint8_t*) x.k_scales + at_s, ps, srow, (size_t) n, cudaMemcpyDeviceToHost, "save loop ks"); dst += (size_t) n * srow;
+                    copy_rows(dst, crow, (const uint8_t*) x.v_codes + at_c, pc, crow, (size_t) n, cudaMemcpyDeviceToHost, "save loop v"); dst += (size_t) n * crow;
+                    copy_rows(dst, srow, (const uint8_t*) x.v_scales + at_s, ps, srow, (size_t) n, cudaMemcpyDeviceToHost, "save loop vs"); dst += (size_t) n * srow;
+                } else {
+                    ck(cudaMemcpy(dst, (const uint8_t*) x.keys + (size_t) first * frow, (size_t) n * frow, cudaMemcpyDeviceToHost), "save loop keys"); dst += (size_t) n * frow;
+                    ck(cudaMemcpy(dst, (const uint8_t*) x.vals + (size_t) first * frow, (size_t) n * frow, cudaMemcpyDeviceToHost), "save loop vals"); dst += (size_t) n * frow;
+                }
+            }
+        }
+        for (int p = 0; p < loop_passes_ - 1; ++p) {
+            for (int il = loop_core_start_; il < loop_core_end_; ++il) {
+                const Block& B = blocks_[(size_t) il];
+                if (B.gdn || B.idx_block <= 0) continue;
+                const float* pool = B.xqsa[(size_t) p].idx_pool;
+                const int64_t r = B.idx_block;
+                const int64_t b0 = (first + r) / r - 1;
+                const int64_t b1 = (first + n) / r;
+                std::memset(dst, 0, (size_t) n * key_b);
+                if (b1 > b0) {
+                    ck(cudaMemcpy2D(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
+                                    (const uint8_t*) pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
+                                    cudaMemcpyDeviceToHost), "save loop idx_pool");
+                }
+                dst += (size_t) n * key_b;
+            }
+        }
     }
 }
 
@@ -2997,42 +3301,96 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                            (size_t) n, cudaMemcpyHostToDevice, "load rows");
             src += (size_t) count * width;
         };
-        for (const Block& B : blocks_) {
+        for (int i = 0; i < (int) blocks_.size(); ++i) {
+            const Block& B = blocks_[(size_t) i];
             if (!B.k_codes) continue;
             const bool h = ring > 0;
-            load(h ? (void*) B.h_k_codes : (void*) B.k_codes, h, at_c, pc, crow);
-            load(h ? (void*) B.h_k_scales : (void*) B.k_scales, h, at_s, ps, srow);
-            load(h ? (void*) B.h_v_codes : (void*) B.v_codes, h, at_c, pc, crow);
-            load(h ? (void*) B.h_v_scales : (void*) B.v_scales, h, at_s, ps, srow);
+            // after a run the bound pointers are the last pass's: the base rows are qsa0's
+            int8_t* kc = loop_core(i) ? B.qsa0.k_codes : B.k_codes;
+            uint16_t* ks = loop_core(i) ? B.qsa0.k_scales : B.k_scales;
+            int8_t* vc = loop_core(i) ? B.qsa0.v_codes : B.v_codes;
+            uint16_t* vs = loop_core(i) ? B.qsa0.v_scales : B.v_scales;
+            load(h ? (void*) B.h_k_codes : (void*) kc, h, at_c, pc, crow);
+            load(h ? (void*) B.h_k_scales : (void*) ks, h, at_s, ps, srow);
+            load(h ? (void*) B.h_v_codes : (void*) vc, h, at_c, pc, crow);
+            load(h ? (void*) B.h_v_scales : (void*) vs, h, at_s, ps, srow);
         }
     } else {
         const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
         const size_t at = (size_t) first * row, bytes = (size_t) n * row;
         const size_t sk = (size_t) (first - from) * row, all = (size_t) count * row;
-        for (const Block& B : blocks_) {
+        for (int i = 0; i < (int) blocks_.size(); ++i) {
+            const Block& B = blocks_[(size_t) i];
             if (!B.keys) continue;
+            uint16_t* keys = loop_core(i) ? B.qsa0.keys : B.keys;
+            uint16_t* vals = loop_core(i) ? B.qsa0.vals : B.vals;
             if (ring > 0) {
                 std::memcpy((uint8_t*) B.h_keys + at, src + sk, bytes); src += all;
                 std::memcpy((uint8_t*) B.h_vals + at, src + sk, bytes); src += all;
             } else {
-                ck(cudaMemcpy((uint8_t*) B.keys + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows"); src += all;
-                ck(cudaMemcpy((uint8_t*) B.vals + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows"); src += all;
+                ck(cudaMemcpy((uint8_t*) keys + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows"); src += all;
+                ck(cudaMemcpy((uint8_t*) vals + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows"); src += all;
             }
         }
     }
 
     const size_t key_b = (size_t) idx_dim_ * sizeof(float);
-    for (const Block& B : blocks_) {
+    for (int i = 0; i < (int) blocks_.size(); ++i) {
+        const Block& B = blocks_[(size_t) i];
         if (!B.idx_pool || B.idx_block <= 0) continue;
+        float* pool = loop_core(i) ? B.qsa0.idx_pool : B.idx_pool;
         const int64_t r = B.idx_block;
         const int64_t b0 = (first + r) / r - 1;
         const int64_t b1 = (first + n) / r;
         if (b1 > b0) {
-            ck(cudaMemcpy2D((uint8_t*) B.idx_pool + (size_t) b0 * key_b, key_b,
+            ck(cudaMemcpy2D((uint8_t*) pool + (size_t) b0 * key_b, key_b,
                             src + (size_t) (b0 * r + r - 1 - from) * key_b, (size_t) r * key_b,
                             key_b, (size_t) (b1 - b0), cudaMemcpyHostToDevice), "load idx_pool");
         }
         src += (size_t) count * key_b;
+    }
+
+    // The loop's extra passes: their core QSA layers' KV and indexer pools, in pass then layer order.
+    if (loop_on_) {
+        const size_t crow = (size_t) n_kv_ * head_dim_;
+        const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
+        const size_t pc = loop_kv_rs_ ? loop_kv_rs_ : crow, ps = loop_kv_rs_ ? loop_kv_rs_ / 32 * sizeof(uint16_t) : srow;
+        const size_t at_c = (size_t) first * pc, at_s = (size_t) first * ps;
+        const size_t frow = crow * sizeof(uint16_t);
+        const size_t sk_f = (size_t) (first - from) * frow, all_f = (size_t) count * frow;
+        for (int p = 0; p < loop_passes_ - 1; ++p) {
+            for (int il = loop_core_start_; il < loop_core_end_; ++il) {
+                const Block& B = blocks_[(size_t) il];
+                if (B.gdn) continue;
+                const Block::XQsa& x = B.xqsa[(size_t) p];
+                if (q8) {
+                    copy_rows((uint8_t*) x.k_codes + at_c, pc, src + (size_t) (first - from) * crow, crow, crow, (size_t) n, cudaMemcpyHostToDevice, "load loop k"); src += (size_t) count * crow;
+                    copy_rows((uint8_t*) x.k_scales + at_s, ps, src + (size_t) (first - from) * srow, srow, srow, (size_t) n, cudaMemcpyHostToDevice, "load loop ks"); src += (size_t) count * srow;
+                    copy_rows((uint8_t*) x.v_codes + at_c, pc, src + (size_t) (first - from) * crow, crow, crow, (size_t) n, cudaMemcpyHostToDevice, "load loop v"); src += (size_t) count * crow;
+                    copy_rows((uint8_t*) x.v_scales + at_s, ps, src + (size_t) (first - from) * srow, srow, srow, (size_t) n, cudaMemcpyHostToDevice, "load loop vs"); src += (size_t) count * srow;
+                } else {
+                    ck(cudaMemcpy((uint8_t*) x.keys + (size_t) first * frow, src + sk_f, (size_t) n * frow, cudaMemcpyHostToDevice), "load loop keys"); src += all_f;
+                    ck(cudaMemcpy((uint8_t*) x.vals + (size_t) first * frow, src + sk_f, (size_t) n * frow, cudaMemcpyHostToDevice), "load loop vals"); src += all_f;
+                }
+            }
+        }
+        for (int p = 0; p < loop_passes_ - 1; ++p) {
+            for (int il = loop_core_start_; il < loop_core_end_; ++il) {
+                const Block& B = blocks_[(size_t) il];
+                if (B.gdn || B.idx_block <= 0) continue;
+                float* pool = B.xqsa[(size_t) p].idx_pool;
+                const int64_t r = B.idx_block;
+                const int64_t b0 = (first + r) / r - 1;
+                const int64_t b1 = (first + n) / r;
+                if (b1 > b0) {
+                    ck(cudaMemcpy2D((uint8_t*) pool + (size_t) b0 * key_b, key_b,
+                                    src + (size_t) (b0 * r + r - 1 - from) * key_b, (size_t) r * key_b,
+                                    key_b, (size_t) (b1 - b0), cudaMemcpyHostToDevice), "load loop idx_pool");
+                }
+                src += (size_t) count * key_b;
+            }
+        }
     }
     if (ring > 0) sync_hot_ring(first + n);
 }

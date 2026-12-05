@@ -2292,6 +2292,11 @@ void usage() {
                  "  --dflash2 PATH         alias for --draft-model PATH (Qwen4 DFlash2 speculative drafter)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
+                 "  --loop-adapter FILE    Qwen4-35B-A3B Looped recurrent-core adapter (.safetensors + sidecar .json,\n"
+                 "                         alesha-v3 gated_workspace): T passes over the core layers, each extra pass\n"
+                 "                         with its own GDN/QSA state; CUDA only, no draft/MTP/DFlash2, no BasinKV,\n"
+                 "                         no --kv-resident, no --batch, one card\n"
+                 "  --loop-passes N        recurrent core passes T with --loop-adapter (default 2; 2..8)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -2520,6 +2525,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-graphs") o.graphs = false;
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
+        else if (a == "--loop-adapter") o.loop_adapter = val();
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(val());
         else if (a == "--basinkv" || a == "--kv-sparse") o.basinkv = true;
         else if (a == "--basinkv-resident") o.basinkv_resident = std::atoi(val());
         else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
